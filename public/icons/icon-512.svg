@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="rkSaasBg512" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="rkSaasSheen512" x1="8" y1="6" x2="52" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#rkSaasBg512)"/>
+  <rect x="5" y="5" width="54" height="54" rx="15" fill="url(#rkSaasSheen512)" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.2"/>
+
+  <path d="M16 30L32 16.5L48 30" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="32" cy="39" r="11.5" fill="#FFFFFF" fill-opacity="0.16" stroke="#FFFFFF" stroke-opacity="0.4" stroke-width="1.2"/>
+  <path d="M27.6 33.4H36.6M27.6 36.8H36.6M30.8 33.4C34.5 33.4 34.5 39.6 28.2 39.6L35.4 45.2" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

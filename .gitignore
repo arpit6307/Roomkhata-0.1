@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.local
+*.local
+.roomkhata_dev_vault.json
+.roomkhata_dev_store/
+*.keystore
+*.jks
+keystore.properties
+twa-build/
+android/app/build/

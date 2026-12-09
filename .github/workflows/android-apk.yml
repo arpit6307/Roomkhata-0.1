@@ -1,0 +1,126 @@
+name: Build RoomKhata Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      domain:
+        description: 'Live Vercel domain (without https://, e.g., roomkhata.vercel.app)'
+        required: true
+        type: string
+      version_name:
+        description: 'App version name (e.g., 1.0.0)'
+        required: false
+        default: '1.0.0'
+        type: string
+      version_code:
+        description: 'Android integer versionCode'
+        required: false
+        default: '1'
+        type: string
+
+jobs:
+  build-twa-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android Build Tools & Platform
+        run: |
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Prepare Keystore (Use Secret or Ephemeral Release Key)
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          mkdir -p twa-build
+          ALIAS="${KEY_ALIAS:-roomkhata}"
+          PASS="${KEYSTORE_PASS:-RoomKhata2026!}"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > twa-build/android.keystore
+          else
+            keytool -genkeypair -v \
+              -keystore twa-build/android.keystore \
+              -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$PASS" -keypass "$PASS" \
+              -dname "CN=RoomKhata, OU=Mobile, O=RoomKhata, L=India, C=IN"
+          fi
+          SHA256=$(keytool -list -v -keystore twa-build/android.keystore -alias "$ALIAS" -storepass "$PASS" | grep "SHA256:" | awk '{print $2}')
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
+          echo "alias=$ALIAS" >> "$GITHUB_OUTPUT"
+          echo "pass=$PASS" >> "$GITHUB_OUTPUT"
+
+      - name: Generate twa-manifest.json & assetlinks.json
+        env:
+          INPUT_DOMAIN: ${{ inputs.domain }}
+          INPUT_VER_NAME: ${{ inputs.version_name }}
+          INPUT_VER_CODE: ${{ inputs.version_code }}
+          CERT_SHA256: ${{ steps.keystore.outputs.sha256 }}
+          KEY_ALIAS: ${{ steps.keystore.outputs.alias }}
+        run: |
+          node << 'EOF'
+          const fs = require('fs');
+          const domain = process.env.INPUT_DOMAIN.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+          const tpl = JSON.parse(fs.readFileSync('twa-manifest.template.json', 'utf8'));
+          tpl.host = domain;
+          tpl.iconUrl = 'https://' + domain + '/icons/icon-512.png';
+          tpl.maskableIconUrl = 'https://' + domain + '/icons/icon-maskable-512.png';
+          tpl.signingKey = { path: './android.keystore', alias: process.env.KEY_ALIAS };
+          tpl.appVersionName = process.env.INPUT_VER_NAME || '1.0.0';
+          tpl.appVersionCode = Number(process.env.INPUT_VER_CODE || 1);
+          tpl.shortcuts = (tpl.shortcuts || []).map((s) => ({
+            ...s,
+            chosenIconUrl: 'https://' + domain + '/icons/icon-192.png',
+          }));
+          fs.writeFileSync('twa-build/twa-manifest.json', JSON.stringify(tpl, null, 2));
+          const assetlinks = [{
+            relation: ['delegate_permission/common.handle_all_urls'],
+            target: {
+              namespace: 'android_app',
+              package_name: tpl.packageId,
+              sha256_cert_fingerprints: [process.env.CERT_SHA256],
+            },
+          }];
+          fs.writeFileSync('twa-build/assetlinks.json', JSON.stringify(assetlinks, null, 2));
+          EOF
+
+      - name: Configure Bubblewrap & Generate Android Project
+        run: |
+          mkdir -p ~/.bubblewrap
+          echo "{\"jdkPath\":\"$JAVA_HOME\",\"androidSdkPath\":\"$ANDROID_HOME\"}" > ~/.bubblewrap/config.json
+          cd twa-build
+          yes | npx --yes @bubblewrap/cli update --skipPwaValidation
+
+      - name: Build Signed APK & AAB
+        env:
+          PASS: ${{ steps.keystore.outputs.pass }}
+        run: |
+          cd twa-build
+          printf "%s\n%s\n" "$PASS" "$PASS" | npx --yes @bubblewrap/cli build
+
+      - name: Upload APK, AAB & assetlinks.json Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: roomkhata-android-release
+          path: |
+            twa-build/*.apk
+            twa-build/*.aab
+            twa-build/assetlinks.json

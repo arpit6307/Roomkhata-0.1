@@ -1,0 +1,50 @@
+{
+  "packageId": "com.roomkhata.app",
+  "host": "YOUR_VERCEL_DOMAIN.vercel.app",
+  "name": "RoomKhata — Shared Rent & Ledger",
+  "launcherName": "RoomKhata",
+  "display": "standalone",
+  "themeColor": "#4F46E5",
+  "themeColorDark": "#0B0F17",
+  "navigationColor": "#FFFFFF",
+  "navigationColorDark": "#0B0F17",
+  "navigationDividerColor": "#E2E8F0",
+  "navigationDividerColorDark": "#1E293B",
+  "backgroundColor": "#F8FAFC",
+  "enableNotifications": true,
+  "startUrl": "/",
+  "iconUrl": "https://YOUR_VERCEL_DOMAIN.vercel.app/icons/icon-512.png",
+  "maskableIconUrl": "https://YOUR_VERCEL_DOMAIN.vercel.app/icons/icon-maskable-512.png",
+  "splashScreenFadeOutDuration": 250,
+  "signingKey": {
+    "path": "./android.keystore",
+    "alias": "roomkhata"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [
+    {
+      "name": "Add Expense",
+      "shortName": "Add Bill",
+      "url": "/expenses",
+      "chosenIconUrl": "https://YOUR_VERCEL_DOMAIN.vercel.app/icons/icon-192.png"
+    },
+    {
+      "name": "Settlements",
+      "shortName": "Settlements",
+      "url": "/settlements",
+      "chosenIconUrl": "https://YOUR_VERCEL_DOMAIN.vercel.app/icons/icon-192.png"
+    }
+  ],
+  "generatorApp": "bubblewrap-cli",
+  "fallbackType": "customtabs",
+  "features": {
+    "playBilling": {
+      "enabled": false
+    },
+    "locationDelegation": {
+      "enabled": false
+    }
+  },
+  "orientation": "portrait"
+}

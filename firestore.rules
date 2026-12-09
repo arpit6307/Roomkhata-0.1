@@ -1,0 +1,1130 @@
+rules_version = '2';
+
+// ==============================================================================
+// RoomKhata Cloud Firestore Security Rules (SaaS + Super Admin Edition)
+// ==============================================================================
+//
+// SUPER ADMIN ("GOD MODE") SETUP & BOOTSTRAP:
+//   `isSuperAdmin()` grants the Founder full read/write/delete access across
+//   all rooms, user profiles, billing orders, private vaults, and audit logs.
+//
+//   How the Founder obtains the `superAdmin: true` Custom Claim:
+//   1. Recommended (Backend Bootstrap): Configure `FOUNDER_UID`, `FOUNDER_EMAIL`,
+//      and `FIREBASE_SERVICE_ACCOUNT_JSON` in your Vercel/server env vars, then
+//      complete the `/api/vault` bootstrap flow which mints the Firebase Auth
+//      Custom Claim `{ superAdmin: true }` via `setSuperAdminCustomClaim()` and
+//      refreshes the ID token.
+//   2. Optional Direct-Deploy Fallback (No Functions/Server): If deploying rules
+//      before setting Custom Claims, you may temporarily add:
+//        `|| request.auth.uid == 'YOUR_FOUNDER_FIREBASE_UID'`
+//      inside `isSuperAdmin()` below, then remove it once the claim is minted.
+//
+// ==============================================================================
+// Assumed Data Model
+// ==============================================================================
+//
+// Collection: /users/{uid}
+// Document ID: Firebase Auth UID
+// Fields:
+//   - uid: string (optional, immutable once set, max 128, must match {uid})
+//   - email: string (required, valid email format, max 254, immutable after create)
+//   - displayName: string (required on create, max 80)
+//   - memberName: string (optional, max 80)
+//   - role: string (required, 'admin' | 'member', immutable by non-SuperAdmin)
+//   - roomId: string | null (optional/required for room access, max 64, immutable once set)
+//   - upiId: string (optional, max 120)
+//   - whatsapp: string (optional, max 30)
+//   - bioNote: string (optional, max 200)
+//   - bloodGroup: string (optional, max 16)
+//   - emergencyContact: string (optional, max 40)
+//   - whatsappReminders: bool (optional)
+//   - photoDataUrl: string (optional, https/http/data:image URL or '', max 300000)
+//   - savedPassword: string (optional, max 128, Room Admin member vault only)
+//   - disabled: bool (optional, Room Admin on room members / Super Admin only)
+//   - createdAt: string | timestamp (optional, max 64, immutable)
+//   - updatedAt: string | timestamp (optional, max 64)
+//   - lastLoginAt: string | timestamp | int (optional, max 64)
+//   - lastActiveMs: int (optional, >= 0)
+//   - deviceType / deviceSummary: string (optional, max 64)
+//   - loginCount: int (optional, 0..10000000)
+//   - personalExpenses: list (optional, max 1000 items)
+//   - personalBudget: number (optional, 0..100000000)
+//   - planTier: string (optional, Super Admin / Backend only after create; 'free' max on create)
+//   - subscription: map (optional, Super Admin / Backend only)
+//   - featureOverrides: map (optional, Super Admin / Backend only)
+//   - superAdmin / isSuperAdmin / customClaims / billingHistory / planExpiresAt (Super Admin / Backend only)
+//
+// Collection: /rooms/{roomId}
+// Document ID: room_<uidPrefix> or room ID
+// Fields:
+//   - roomName: string (required, 1..100)
+//   - adminUid: string (required, 1..128, immutable)
+//   - adminName: string (optional, max 80)
+//   - upiId: string (optional, max 120)
+//   - createdAt: string | timestamp (optional, max 64, immutable)
+//   - updatedAt: string | timestamp (optional, max 64)
+//   - planTier / subscription / featureOverrides / suspended (Super Admin / Backend only)
+//
+// Subcollection: /rooms/{roomId}/cycles/{cycleId}
+// Fields:
+//   - monthLabel: string (required, 1..64)
+//   - totalRent: number (required, 0..100000000)
+//   - splitCount: number (required, 0..200)
+//   - members: list (optional, max 100)
+//   - activeMembers: list (optional, max 100)
+//   - expenses: list (optional, max 1000)
+//   - exitPool: map (optional, max 20 keys)
+//   - paymentStatus: map (optional, max 100 keys)
+//   - partialPayments: map (optional, max 100 keys)
+//   - auditLogs: list (optional, max 100 items)
+//
+// Subcollection: /rooms/{roomId}/cycles/{cycleId}/expenses/{expId}
+// Fields:
+//   - type: string (required, 'shared_shop' | 'personal')
+//   - source: string | null (optional, max 32)
+//   - amount: number (required, > 0 && <= 10000000)
+//   - note: string (required, 1..300)
+//   - member / paidBy / addedBy: string | null (optional, max 80)
+//   - splitMembers: list | null (optional, max 100)
+//   - addedByUid: string | null (optional/required for member create, max 128, immutable for member)
+//   - createdAt: string | timestamp (required, max 64)
+//
+// Subcollection: /rooms/{roomId}/cycles/{cycleId}/auditLogs/{logId}
+// Fields:
+//   - id: string (optional, max 80)
+//   - action: string (required, 1..80)
+//   - field: string (optional, max 160)
+//   - oldValue / newValue: string (optional, max 300)
+//   - timestamp: string | timestamp (required, max 64)
+//   - actorUid / actorName: string (optional)
+//
+// Subcollection: /rooms/{roomId}/messages/{msgId}
+// Fields:
+//   - senderUid: string (required, == request.auth.uid on create, max 128, immutable)
+//   - senderName: string (required, 1..80)
+//   - role: string (required, 'admin' | 'member'; 'admin' requires isRoomAdmin)
+//   - text: string (required, 1..2000)
+//   - createdAtMs: int (required, > 0, immutable)
+//   - createdAt: string | timestamp (required, max 64, immutable)
+//
+// Collection: /system_config/{docId} (e.g., features, pricing_plans, campaigns)
+//   - Publicly readable ONLY for non-sensitive SaaS pricing/promo/feature flags on AuthPage.
+//   - SECURITY INVARIANT: NEVER store Merchant VPA, API keys, or secrets here; use founder_private_vault.
+//   - Writable ONLY by Super Admin.
+//
+// Collection: /payment_orders/{orderId}
+// Fields:
+//   - id: string (optional, max 128, immutable)
+//   - uid: string (required, == request.auth.uid, max 128, immutable)
+//   - planId: string (required, 1..64, immutable)
+//   - planTier / durationDays / couponCode: (optional, immutable by client)
+//   - amount: number (required, > 0 && <= 1000000, immutable)
+//   - status: string (required; client create: 'created' | 'pending_verification'; client update: 'pending_verification' only)
+//   - utr / utrNumber: string | null (optional, '' or 12-digit numeric string)
+//   - orderCode / planName / billingCycle / currency / promoCode / originalAmount / discountAmount / roomId / paymentMethod / gateway / source / expiresAt / notes (immutable by client on update)
+//   - payerUpiId / payerName / proofNote / screenshotUrl / submittedAt / updatedAt (client proof fields)
+//   - verifiedBy / verifiedAt / approvedAt / approvedBy / rejectedAt / rejectedBy / rejectionReason / verificationMethod / webhookMatch / adminNotes / grantedUntil (Super Admin / Backend ONLY)
+//
+// Collection: /utr_registry/{utrId}
+// Document ID: 12-digit numeric UTR string (^[0-9]{12}$)
+// Fields:
+//   - uid: string (required, == request.auth.uid, max 128)
+//   - orderId: string (required, must reference an order owned by request.auth.uid, max 128)
+//   - utr: string (required, must equal utrId)
+//   - amount: number (optional, > 0 && <= 1000000)
+//   - planId: string (optional, max 64)
+//   - status: string (optional, 'pending' | 'pending_verification' | 'claimed')
+//   - createdAt / claimedAt: string | timestamp | int (optional, max 64)
+//
+// Collection: /founder_private_vault/{docId} (payout_config, security_credentials, webhook_secrets)
+//   - Strictly Super Admin / Backend Admin SDK only. Zero access for users or Room Admins.
+//
+// Collection: /founder_private_audit/{logId}
+//   - Strictly Super Admin / Backend Admin SDK only. Stores Ghost Mode actions invisibly.
+//
+// Collection: /admin_recycle_bin/{trashId}
+//   - Strictly Super Admin / Backend Admin SDK only. Holds archived soft-deleted users,
+//     rooms, cycles, promo posters, and orders for 1-click Super Admin restore
+//     (id, itemType, itemId, title, subtitle, targetPath, payload, extraDocs,
+//      deletedBy, deletedAt, deletedAtMs, restored).
+//
+// Collection: /system_snapshots/{snapshotId}
+//   - Strictly Super Admin / Backend Admin SDK only. Holds automatic pre-mutation safety
+//     checkpoints (`system_config` history and manual full SaaS restore points).
+//
+// Collection: /telemetry_events/{eventId}
+// Fields:
+//   - uid: string (required, == request.auth.uid, max 128)
+//   - email / displayName / role / eventType / event / eventName / type / category / page / route / planTier / roomId / deviceType / deviceSummary / appVersion / meta / metadata / createdAt / createdAtMs / timestamp
+//   - Append-only for signed-in users (own uid); read/update/delete strictly Super Admin only.
+//
+// Collection: /security_lockouts/{lockId}
+// Document ID: 28-char SHA-256 hex digest of normalized email
+// Fields:
+//   - id: string (optional, 28-char lockId)
+//   - email: string (required, normalized email)
+//   - uid: string | null (optional)
+//   - displayName: string (optional)
+//   - roomId: string | null (optional)
+//   - attempts: int (required, >= 1)
+//   - locked: bool (required)
+//   - lockedAt: string (required, ISO 8601 timestamp)
+//   - lockedAtMs: int (required, > 0)
+//   - lockedUntilMs: int (required, >= 0)
+//   - deviceSummary: string (optional, max 64)
+//   - unlockedByAdmin: bool (required)
+//   - Written by server `/api/security-event` (Admin SDK); read/write strictly Super Admin ONLY.
+//
+// ==============================================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return isSignedIn() && request.auth.token.superAdmin == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 254 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+        url.size() <= 2048 &&
+        (url.matches("^https://.*") || url.matches("^http://.*"));
+    }
+
+    function isValidPhotoDataUrl(val) {
+      return val is string &&
+        val.size() <= 300000 &&
+        (
+          val == "" ||
+          val.matches("^https://.*") ||
+          val.matches("^http://.*") ||
+          val.matches("^data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$")
+        );
+    }
+
+    function isValidTimestampOrDateString(val) {
+      return val is timestamp ||
+        (val is string && val.size() > 0 && val.size() <= 64);
+    }
+
+    function userExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isUserActive() {
+      return userExists() && (!('disabled' in userDoc()) || userDoc().disabled != true);
+    }
+
+    function roomExists(roomId) {
+      return roomId is string &&
+        roomId.matches('^[a-zA-Z0-9_-]{1,64}$') &&
+        exists(/databases/$(database)/documents/rooms/$(roomId));
+    }
+
+    function belongsToRoom(roomId) {
+      return isSignedIn() &&
+        roomId is string &&
+        roomId.matches('^[a-zA-Z0-9_-]{1,64}$') &&
+        isUserActive() &&
+        userDoc().roomId == roomId;
+    }
+
+    function isRoomAdmin(roomId) {
+      return isSignedIn() &&
+        roomExists(roomId) &&
+        (!userExists() || !('disabled' in userDoc()) || userDoc().disabled != true) &&
+        get(/databases/$(database)/documents/rooms/$(roomId)).data.adminUid == request.auth.uid;
+    }
+
+    function isExpectedOwnRoomId(roomId) {
+      return roomId is string && (
+        (request.auth.uid.size() >= 10 && roomId == ('room_' + request.auth.uid[0:10])) ||
+        (request.auth.uid.size() < 10 && roomId == ('room_' + request.auth.uid))
+      );
+    }
+
+    // =========================================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // =========================================================================
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields([
+          'uid', 'email', 'displayName', 'memberName', 'role', 'roomId',
+          'upiId', 'whatsapp', 'bioNote', 'bloodGroup', 'emergencyContact',
+          'whatsappReminders', 'photoDataUrl', 'savedPassword', 'disabled',
+          'createdAt', 'updatedAt', 'lastLoginAt', 'lastActiveMs',
+          'deviceType', 'deviceSummary', 'loginCount',
+          'personalExpenses', 'personalBudget',
+          'planTier', 'subscription', 'featureOverrides',
+          'superAdmin', 'isSuperAdmin', 'customClaims', 'billingHistory', 'planExpiresAt'
+        ]) &&
+        hasRequiredFields(['email', 'displayName', 'role']) &&
+        (!('uid' in data) || (data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128)) &&
+        isValidEmail(data.email) &&
+        (data.displayName is string && data.displayName.size() <= 80) &&
+        (!('memberName' in data) || (data.memberName is string && data.memberName.size() <= 80)) &&
+        (data.role in ['admin', 'member']) &&
+        (!('roomId' in data) || data.roomId == null || (data.roomId is string && data.roomId.size() <= 64)) &&
+        (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120)) &&
+        (!('whatsapp' in data) || (data.whatsapp is string && data.whatsapp.size() <= 30)) &&
+        (!('bioNote' in data) || (data.bioNote is string && data.bioNote.size() <= 200)) &&
+        (!('bloodGroup' in data) || (data.bloodGroup is string && data.bloodGroup.size() <= 16)) &&
+        (!('emergencyContact' in data) || (data.emergencyContact is string && data.emergencyContact.size() <= 40)) &&
+        (!('whatsappReminders' in data) || data.whatsappReminders is bool) &&
+        (!('photoDataUrl' in data) || isValidPhotoDataUrl(data.photoDataUrl)) &&
+        (!('savedPassword' in data) || (data.savedPassword is string && data.savedPassword.size() <= 128)) &&
+        (!('disabled' in data) || data.disabled is bool) &&
+        (!('createdAt' in data) || isValidTimestampOrDateString(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt)) &&
+        (!('lastLoginAt' in data) || data.lastLoginAt is timestamp || data.lastLoginAt is int || (data.lastLoginAt is string && data.lastLoginAt.size() <= 64)) &&
+        (!('lastActiveMs' in data) || (data.lastActiveMs is int && data.lastActiveMs >= 0)) &&
+        (!('deviceType' in data) || (data.deviceType is string && data.deviceType.size() <= 64)) &&
+        (!('deviceSummary' in data) || (data.deviceSummary is string && data.deviceSummary.size() <= 64)) &&
+        (!('loginCount' in data) || (data.loginCount is int && data.loginCount >= 0 && data.loginCount <= 10000000)) &&
+        (!('personalExpenses' in data) || (data.personalExpenses is list && data.personalExpenses.size() <= 1000)) &&
+        (!('personalBudget' in data) || (data.personalBudget is number && data.personalBudget >= 0 && data.personalBudget <= 100000000)) &&
+        (!('planTier' in data) || (data.planTier is string && data.planTier.size() <= 32)) &&
+        (!('subscription' in data) || (data.subscription is map && data.subscription.size() <= 20)) &&
+        (!('featureOverrides' in data) || (data.featureOverrides is map && data.featureOverrides.size() <= 50)) &&
+        (!('superAdmin' in data) || data.superAdmin is bool) &&
+        (!('isSuperAdmin' in data) || data.isSuperAdmin is bool);
+    }
+
+    function isValidRoom(data) {
+      return hasOnlyAllowedFields([
+          'roomName', 'adminUid', 'adminName', 'upiId', 'createdAt', 'updatedAt',
+          'planTier', 'subscription', 'featureOverrides', 'suspended'
+        ]) &&
+        hasRequiredFields(['roomName', 'adminUid']) &&
+        (data.roomName is string && data.roomName.size() > 0 && data.roomName.size() <= 100) &&
+        (data.adminUid is string && data.adminUid.size() > 0 && data.adminUid.size() <= 128) &&
+        (!('adminName' in data) || (data.adminName is string && data.adminName.size() <= 80)) &&
+        (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120)) &&
+        (!('createdAt' in data) || isValidTimestampOrDateString(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt)) &&
+        (!('planTier' in data) || (data.planTier is string && data.planTier.size() <= 32)) &&
+        (!('subscription' in data) || (data.subscription is map && data.subscription.size() <= 20)) &&
+        (!('featureOverrides' in data) || (data.featureOverrides is map && data.featureOverrides.size() <= 50)) &&
+        (!('suspended' in data) || data.suspended is bool);
+    }
+
+    function isValidCycle(data) {
+      return hasOnlyAllowedFields([
+          'monthLabel', 'totalRent', 'splitCount', 'members', 'activeMembers',
+          'expenses', 'exitPool', 'paymentStatus', 'partialPayments', 'auditLogs'
+        ]) &&
+        hasRequiredFields(['monthLabel', 'totalRent', 'splitCount']) &&
+        (data.monthLabel is string && data.monthLabel.size() > 0 && data.monthLabel.size() <= 64) &&
+        (data.totalRent is number && data.totalRent >= 0 && data.totalRent <= 100000000) &&
+        (data.splitCount is number && data.splitCount >= 0 && data.splitCount <= 200) &&
+        (!('members' in data) || (data.members is list && data.members.size() <= 100)) &&
+        (!('activeMembers' in data) || (data.activeMembers is list && data.activeMembers.size() <= 100)) &&
+        (!('expenses' in data) || (data.expenses is list && data.expenses.size() <= 1000)) &&
+        (!('exitPool' in data) || (data.exitPool is map && data.exitPool.size() <= 20)) &&
+        (!('paymentStatus' in data) || (data.paymentStatus is map && data.paymentStatus.size() <= 100)) &&
+        (!('partialPayments' in data) || (data.partialPayments is map && data.partialPayments.size() <= 100)) &&
+        (!('auditLogs' in data) || (data.auditLogs is list && data.auditLogs.size() <= 100));
+    }
+
+    function isValidRoomExpense(data) {
+      return hasOnlyAllowedFields([
+          'type', 'source', 'amount', 'note', 'member', 'paidBy',
+          'splitMembers', 'addedBy', 'addedByUid', 'createdAt'
+        ]) &&
+        hasRequiredFields(['type', 'amount', 'note', 'createdAt']) &&
+        (data.type in ['shared_shop', 'personal']) &&
+        (!('source' in data) || data.source == null || (data.source is string && data.source.size() <= 32)) &&
+        (data.amount is number && data.amount > 0 && data.amount <= 10000000) &&
+        (data.note is string && data.note.size() > 0 && data.note.size() <= 300) &&
+        (!('member' in data) || data.member == null || (data.member is string && data.member.size() <= 80)) &&
+        (!('paidBy' in data) || data.paidBy == null || (data.paidBy is string && data.paidBy.size() <= 80)) &&
+        (!('splitMembers' in data) || data.splitMembers == null || (data.splitMembers is list && data.splitMembers.size() <= 100)) &&
+        (!('addedBy' in data) || data.addedBy == null || (data.addedBy is string && data.addedBy.size() <= 80)) &&
+        (!('addedByUid' in data) || data.addedByUid == null || (data.addedByUid is string && data.addedByUid.size() <= 128)) &&
+        isValidTimestampOrDateString(data.createdAt);
+    }
+
+    function isValidAuditLog(data) {
+      return hasOnlyAllowedFields([
+          'id', 'timestamp', 'action', 'field', 'oldValue', 'newValue', 'actorUid', 'actorName'
+        ]) &&
+        hasRequiredFields(['action', 'timestamp']) &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 80)) &&
+        (data.action is string && data.action.size() > 0 && data.action.size() <= 80) &&
+        (!('field' in data) || (data.field is string && data.field.size() <= 160)) &&
+        (!('oldValue' in data) || (data.oldValue is string && data.oldValue.size() <= 300)) &&
+        (!('newValue' in data) || (data.newValue is string && data.newValue.size() <= 300)) &&
+        isValidTimestampOrDateString(data.timestamp) &&
+        (!('actorUid' in data) || (data.actorUid is string && data.actorUid.size() <= 128)) &&
+        (!('actorName' in data) || (data.actorName is string && data.actorName.size() <= 80));
+    }
+
+    function isValidChatImageUrl(val) {
+      return val is string &&
+        val.size() <= 1000 &&
+        (val == '' || val.matches('^https://.*'));
+    }
+
+    function isValidChatReplyTo(reply) {
+      return reply == null || (
+        reply is map &&
+        reply.keys().hasOnly(['id', 'senderName', 'text']) &&
+        reply.keys().hasAll(['id', 'senderName', 'text']) &&
+        reply.id is string && reply.id.size() > 0 && reply.id.size() <= 128 &&
+        reply.senderName is string && reply.senderName.size() <= 80 &&
+        reply.text is string && reply.text.size() <= 240
+      );
+    }
+
+    function isValidReactionEntry(keys, vals, idx) {
+      return vals.size() <= idx || (
+        keys[idx] is string && keys[idx].size() > 0 && keys[idx].size() <= 32 &&
+        vals[idx] is list && vals[idx].size() <= 100 &&
+        (vals[idx].size() == 0 || (vals[idx][0] is string && vals[idx][0].size() > 0 && vals[idx][0].size() <= 128))
+      );
+    }
+
+    function isValidChatReactionEntries(keys, vals) {
+      return isValidReactionEntry(keys, vals, 0) &&
+        isValidReactionEntry(keys, vals, 1) &&
+        isValidReactionEntry(keys, vals, 2) &&
+        isValidReactionEntry(keys, vals, 3) &&
+        isValidReactionEntry(keys, vals, 4) &&
+        isValidReactionEntry(keys, vals, 5) &&
+        isValidReactionEntry(keys, vals, 6) &&
+        isValidReactionEntry(keys, vals, 7) &&
+        isValidReactionEntry(keys, vals, 8) &&
+        isValidReactionEntry(keys, vals, 9) &&
+        isValidReactionEntry(keys, vals, 10) &&
+        isValidReactionEntry(keys, vals, 11) &&
+        isValidReactionEntry(keys, vals, 12) &&
+        isValidReactionEntry(keys, vals, 13) &&
+        isValidReactionEntry(keys, vals, 14) &&
+        isValidReactionEntry(keys, vals, 15) &&
+        isValidReactionEntry(keys, vals, 16) &&
+        isValidReactionEntry(keys, vals, 17) &&
+        isValidReactionEntry(keys, vals, 18) &&
+        isValidReactionEntry(keys, vals, 19);
+    }
+
+    function isValidChatReactions(reactions) {
+      return reactions is map &&
+        reactions.size() <= 20 &&
+        isValidChatReactionEntries(reactions.keys(), reactions.values());
+    }
+
+    function isValidPollOption(opt) {
+      return opt is map &&
+        opt.keys().hasOnly(['id', 'text', 'label', 'votes']) &&
+        (!('id' in opt) || opt.id is int || (opt.id is string && opt.id.size() > 0 && opt.id.size() <= 64)) &&
+        (!('text' in opt) || (opt.text is string && opt.text.size() <= 160)) &&
+        (!('label' in opt) || (opt.label is string && opt.label.size() <= 160)) &&
+        (
+          ('text' in opt && opt.text is string && opt.text.size() > 0) ||
+          ('label' in opt && opt.label is string && opt.label.size() > 0)
+        ) &&
+        (
+          !('votes' in opt) ||
+          (
+            opt.votes is list &&
+            opt.votes.size() <= 100 &&
+            (
+              opt.votes.size() == 0 ||
+              (opt.votes[0] is string && opt.votes[0].size() > 0 && opt.votes[0].size() <= 128) ||
+              (opt.votes[0] is map && opt.votes[0].size() <= 4)
+            )
+          )
+        );
+    }
+
+    function isValidPollOptionsList(opts) {
+      return opts is list &&
+        opts.size() >= 2 &&
+        opts.size() <= 6 &&
+        isValidPollOption(opts[0]) &&
+        isValidPollOption(opts[1]) &&
+        (opts.size() <= 2 || isValidPollOption(opts[2])) &&
+        (opts.size() <= 3 || isValidPollOption(opts[3])) &&
+        (opts.size() <= 4 || isValidPollOption(opts[4])) &&
+        (opts.size() <= 5 || isValidPollOption(opts[5]));
+    }
+
+    function isValidChatPoll(poll) {
+      return poll is map &&
+        poll.keys().hasOnly(['question', 'options', 'closed', 'multiple']) &&
+        poll.keys().hasAll(['question', 'options', 'closed']) &&
+        poll.question is string && poll.question.size() > 0 && poll.question.size() <= 240 &&
+        isValidPollOptionsList(poll.options) &&
+        poll.closed is bool &&
+        (!('multiple' in poll) || poll.multiple is bool);
+    }
+
+    function isPollOptionMetaUnchanged(oldOpt, newOpt) {
+      return oldOpt is map && newOpt is map &&
+        newOpt.keys().hasOnly(['id', 'text', 'label', 'votes']) &&
+        ((!('id' in oldOpt) && !('id' in newOpt)) || ('id' in oldOpt && 'id' in newOpt && newOpt.id == oldOpt.id)) &&
+        ((!('text' in oldOpt) && !('text' in newOpt)) || ('text' in oldOpt && 'text' in newOpt && newOpt.text == oldOpt.text)) &&
+        ((!('label' in oldOpt) && !('label' in newOpt)) || ('label' in oldOpt && 'label' in newOpt && newOpt.label == oldOpt.label));
+    }
+
+    function areAllPollOptionsMetaUnchanged(oldOpts, newOpts) {
+      return oldOpts is list && newOpts is list &&
+        newOpts.size() == oldOpts.size() &&
+        oldOpts.size() >= 2 && oldOpts.size() <= 6 &&
+        isPollOptionMetaUnchanged(oldOpts[0], newOpts[0]) &&
+        isPollOptionMetaUnchanged(oldOpts[1], newOpts[1]) &&
+        (oldOpts.size() <= 2 || isPollOptionMetaUnchanged(oldOpts[2], newOpts[2])) &&
+        (oldOpts.size() <= 3 || isPollOptionMetaUnchanged(oldOpts[3], newOpts[3])) &&
+        (oldOpts.size() <= 4 || isPollOptionMetaUnchanged(oldOpts[4], newOpts[4])) &&
+        (oldOpts.size() <= 5 || isPollOptionMetaUnchanged(oldOpts[5], newOpts[5]));
+    }
+
+    function isValidMemberPollUpdate(oldData, newData) {
+      return ('poll' in oldData) &&
+        oldData.poll is map &&
+        newData.poll is map &&
+        newData.poll.question == oldData.poll.question &&
+        areAllPollOptionsMetaUnchanged(oldData.poll.options, newData.poll.options) &&
+        (
+          (!('multiple' in oldData.poll) && !('multiple' in newData.poll)) ||
+          ('multiple' in oldData.poll && 'multiple' in newData.poll && newData.poll.multiple == oldData.poll.multiple)
+        ) &&
+        (
+          (oldData.poll.closed == false && newData.poll.closed == false) ||
+          oldData.senderUid == request.auth.uid
+        );
+    }
+
+    function isValidChatBillMeta(b) {
+      return b is map &&
+        b.size() > 0 &&
+        b.keys().hasOnly([
+          'title', 'amount', 'category', 'payerName',
+          'upiId', 'splitNote', 'expenseId', 'cycleId'
+        ]) &&
+        (!('title' in b) || b.title == null || (b.title is string && b.title.size() <= 120)) &&
+        (!('amount' in b) || b.amount == null || (b.amount is number && b.amount >= 0 && b.amount <= 10000000)) &&
+        (!('category' in b) || b.category == null || (b.category is string && b.category.size() <= 40)) &&
+        (!('payerName' in b) || b.payerName == null || (b.payerName is string && b.payerName.size() <= 80)) &&
+        (!('upiId' in b) || b.upiId == null || (b.upiId is string && b.upiId.size() <= 120)) &&
+        (!('splitNote' in b) || b.splitNote == null || (b.splitNote is string && b.splitNote.size() <= 240)) &&
+        (!('expenseId' in b) || b.expenseId == null || (b.expenseId is string && b.expenseId.size() <= 128)) &&
+        (!('cycleId' in b) || b.cycleId == null || (b.cycleId is string && b.cycleId.size() <= 64)) &&
+        (
+          ('title' in b && b.title is string && b.title.size() > 0) ||
+          ('amount' in b && b.amount is number) ||
+          ('upiId' in b && b.upiId is string && b.upiId.size() > 0)
+        );
+    }
+
+    function isValidRoomMessage(data) {
+      return hasOnlyAllowedFields([
+          'senderUid', 'senderName', 'role', 'text', 'createdAtMs', 'createdAt',
+          'messageType', 'imageUrl', 'replyTo', 'reactions', 'poll', 'billMeta',
+          'pinned', 'pinnedBy', 'editedAtMs', 'deleted'
+        ]) &&
+        hasRequiredFields(['senderUid', 'senderName', 'role', 'createdAtMs', 'createdAt']) &&
+        (data.senderUid is string && data.senderUid.size() > 0 && data.senderUid.size() <= 128) &&
+        (data.senderName is string && data.senderName.size() > 0 && data.senderName.size() <= 80) &&
+        (data.role in ['admin', 'member']) &&
+        (!('text' in data) || data.text == null || (data.text is string && data.text.size() <= 2000)) &&
+        (data.createdAtMs is int && data.createdAtMs > 0) &&
+        isValidTimestampOrDateString(data.createdAt) &&
+        (!('messageType' in data) || data.messageType in ['text', 'image', 'poll', 'bill_card', 'upi_nudge', 'announcement']) &&
+        (!('imageUrl' in data) || data.imageUrl == null || isValidChatImageUrl(data.imageUrl)) &&
+        (!('replyTo' in data) || isValidChatReplyTo(data.replyTo)) &&
+        (!('reactions' in data) || isValidChatReactions(data.reactions)) &&
+        (!('poll' in data) || data.poll == null || isValidChatPoll(data.poll)) &&
+        (!('billMeta' in data) || data.billMeta == null || isValidChatBillMeta(data.billMeta)) &&
+        (!('pinned' in data) || data.pinned is bool) &&
+        (!('pinnedBy' in data) || data.pinnedBy == null || (data.pinnedBy is string && data.pinnedBy.size() <= 80)) &&
+        (!('editedAtMs' in data) || data.editedAtMs == null || (data.editedAtMs is int && data.editedAtMs > 0)) &&
+        (!('deleted' in data) || data.deleted is bool) &&
+        (
+          ('deleted' in data && data.deleted == true) ||
+          ('text' in data && data.text is string && data.text.size() > 0) ||
+          ('imageUrl' in data && data.imageUrl is string && data.imageUrl.size() > 0) ||
+          ('poll' in data && data.poll is map) ||
+          ('billMeta' in data && data.billMeta is map)
+        );
+    }
+
+    function isValidUtrValue(val) {
+      return val == null || val == '' || (val is string && val.matches('^[0-9]{12}$'));
+    }
+
+    function isValidPaymentOrder(data) {
+      return hasOnlyAllowedFields([
+          'id', 'uid', 'userEmail', 'userName', 'roomId', 'orderCode', 'planId',
+          'planName', 'planTier', 'billingCycle', 'durationDays',
+          'amount', 'originalAmount', 'discountAmount', 'currency',
+          'promoCode', 'couponCode', 'status', 'utr', 'utrNumber',
+          'payerUpiId', 'payerName', 'proofNote', 'screenshotUrl',
+          'paymentMethod', 'gateway', 'source', 'deviceType', 'notes',
+          'expiresAt', 'createdAt', 'submittedAt', 'updatedAt',
+          'verifiedBy', 'verifiedAt', 'approvedAt', 'approvedBy', 'rejectedAt',
+          'rejectedBy', 'rejectionReason', 'verificationMethod', 'webhookMatch',
+          'adminNotes', 'grantedUntil'
+        ]) &&
+        hasRequiredFields(['uid', 'planId', 'amount', 'status']) &&
+        (!('id' in data) || (data.id is string && data.id.size() <= 128)) &&
+        (data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128) &&
+        (!('userEmail' in data) || data.userEmail == null || data.userEmail == '' || isValidEmail(data.userEmail)) &&
+        (!('userName' in data) || data.userName == null || (data.userName is string && data.userName.size() <= 80)) &&
+        (!('roomId' in data) || data.roomId == null || (data.roomId is string && data.roomId.size() <= 64)) &&
+        (!('orderCode' in data) || data.orderCode == null || (data.orderCode is string && data.orderCode.size() <= 32)) &&
+        (data.planId is string && data.planId.size() > 0 && data.planId.size() <= 64) &&
+        (!('planName' in data) || data.planName == null || (data.planName is string && data.planName.size() <= 80)) &&
+        (!('planTier' in data) || data.planTier == null || (data.planTier is string && data.planTier.size() <= 32)) &&
+        (!('billingCycle' in data) || data.billingCycle == null || (data.billingCycle is string && data.billingCycle.size() <= 32)) &&
+        (!('durationDays' in data) || (data.durationDays is number && data.durationDays > 0 && data.durationDays <= 40000)) &&
+        (data.amount is number && data.amount > 0 && data.amount <= 1000000) &&
+        (!('originalAmount' in data) || (data.originalAmount is number && data.originalAmount >= 0 && data.originalAmount <= 1000000)) &&
+        (!('discountAmount' in data) || (data.discountAmount is number && data.discountAmount >= 0 && data.discountAmount <= 1000000)) &&
+        (!('currency' in data) || (data.currency is string && data.currency.size() <= 10)) &&
+        (!('promoCode' in data) || data.promoCode == null || (data.promoCode is string && data.promoCode.size() <= 40)) &&
+        (!('couponCode' in data) || data.couponCode == null || (data.couponCode is string && data.couponCode.size() <= 40)) &&
+        (data.status in ['created', 'pending_verification', 'approved', 'verified', 'rejected', 'expired', 'refunded']) &&
+        (!('utr' in data) || isValidUtrValue(data.utr)) &&
+        (!('utrNumber' in data) || isValidUtrValue(data.utrNumber)) &&
+        (!('payerUpiId' in data) || data.payerUpiId == null || (data.payerUpiId is string && data.payerUpiId.size() <= 120)) &&
+        (!('payerName' in data) || data.payerName == null || (data.payerName is string && data.payerName.size() <= 80)) &&
+        (!('proofNote' in data) || data.proofNote == null || (data.proofNote is string && data.proofNote.size() <= 300)) &&
+        (!('screenshotUrl' in data) || data.screenshotUrl == null || data.screenshotUrl == '' || isValidUrl(data.screenshotUrl)) &&
+        (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 32)) &&
+        (!('gateway' in data) || (data.gateway is string && data.gateway.size() <= 32)) &&
+        (!('source' in data) || (data.source is string && data.source.size() <= 64)) &&
+        (!('deviceType' in data) || (data.deviceType is string && data.deviceType.size() <= 64)) &&
+        (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 300)) &&
+        (!('expiresAt' in data) || data.expiresAt is timestamp || data.expiresAt is int || (data.expiresAt is string && data.expiresAt.size() <= 64)) &&
+        (!('createdAt' in data) || data.createdAt is timestamp || data.createdAt is int || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('submittedAt' in data) || data.submittedAt == null || data.submittedAt is timestamp || data.submittedAt is int || (data.submittedAt is string && data.submittedAt.size() <= 64)) &&
+        (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp || data.updatedAt is int || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    function hasNoServerOrderVerificationFields(data) {
+      return !data.keys().hasAny([
+        'verifiedBy', 'verifiedAt', 'approvedAt', 'approvedBy',
+        'rejectedAt', 'rejectedBy', 'rejectionReason',
+        'verificationMethod', 'webhookMatch', 'adminNotes', 'grantedUntil'
+      ]);
+    }
+
+    function isValidUtrClaim(utrId, data) {
+      return utrId.matches('^[0-9]{12}$') &&
+        hasOnlyAllowedFields(['uid', 'orderId', 'utr', 'amount', 'planId', 'status', 'createdAt', 'claimedAt']) &&
+        hasRequiredFields(['uid', 'orderId', 'utr']) &&
+        data.uid == request.auth.uid &&
+        data.utr == utrId &&
+        (data.orderId is string && data.orderId.matches('^[a-zA-Z0-9_-]{3,128}$')) &&
+        (!('amount' in data) || (data.amount is number && data.amount > 0 && data.amount <= 1000000)) &&
+        (!('planId' in data) || (data.planId is string && data.planId.size() <= 64)) &&
+        (!('status' in data) || data.status in ['pending', 'pending_verification', 'claimed']) &&
+        (!('createdAt' in data) || data.createdAt is timestamp || data.createdAt is int || (data.createdAt is string && data.createdAt.size() <= 64)) &&
+        (!('claimedAt' in data) || data.claimedAt is timestamp || data.claimedAt is int || (data.claimedAt is string && data.claimedAt.size() <= 64)) &&
+        existsAfter(/databases/$(database)/documents/payment_orders/$(data.orderId)) &&
+        getAfter(/databases/$(database)/documents/payment_orders/$(data.orderId)).data.uid == request.auth.uid;
+    }
+
+    function isValidTelemetryMeta(m) {
+      return m is map &&
+        m.size() <= 16 &&
+        m.keys().hasOnly([
+          'action', 'label', 'value', 'planId', 'orderId', 'source',
+          'cycleId', 'durationMs', 'screen', 'status', 'error', 'theme',
+          'tab', 'method', 'feature', 'platform', 'campaignId', 'tier'
+        ]) &&
+        (!('action' in m) || (m.action is string && m.action.size() <= 80)) &&
+        (!('label' in m) || (m.label is string && m.label.size() <= 120)) &&
+        (!('value' in m) || m.value is number || m.value is bool || (m.value is string && m.value.size() <= 120)) &&
+        (!('planId' in m) || (m.planId is string && m.planId.size() <= 64)) &&
+        (!('orderId' in m) || (m.orderId is string && m.orderId.size() <= 128)) &&
+        (!('source' in m) || (m.source is string && m.source.size() <= 80)) &&
+        (!('cycleId' in m) || (m.cycleId is string && m.cycleId.size() <= 32)) &&
+        (!('durationMs' in m) || (m.durationMs is number && m.durationMs >= 0 && m.durationMs <= 86400000)) &&
+        (!('screen' in m) || (m.screen is string && m.screen.size() <= 80)) &&
+        (!('status' in m) || (m.status is string && m.status.size() <= 64)) &&
+        (!('error' in m) || (m.error is string && m.error.size() <= 200)) &&
+        (!('theme' in m) || (m.theme is string && m.theme.size() <= 32)) &&
+        (!('tab' in m) || (m.tab is string && m.tab.size() <= 64)) &&
+        (!('method' in m) || (m.method is string && m.method.size() <= 64)) &&
+        (!('feature' in m) || (m.feature is string && m.feature.size() <= 64)) &&
+        (!('platform' in m) || (m.platform is string && m.platform.size() <= 64)) &&
+        (!('campaignId' in m) || (m.campaignId is string && m.campaignId.size() <= 64)) &&
+        (!('tier' in m) || (m.tier is string && m.tier.size() <= 32));
+    }
+
+    function isValidTelemetryEvent(data) {
+      return hasOnlyAllowedFields([
+          'uid', 'email', 'displayName', 'role', 'eventType', 'event', 'eventName',
+          'type', 'category', 'page', 'route', 'planTier', 'roomId', 'meta', 'metadata',
+          'deviceType', 'deviceSummary', 'appVersion', 'createdAt', 'createdAtMs', 'timestamp'
+        ]) &&
+        hasRequiredFields(['uid']) &&
+        ('eventType' in data || 'event' in data || 'eventName' in data || 'type' in data) &&
+        data.uid == request.auth.uid &&
+        (!('email' in data) || data.email == '' || isValidEmail(data.email)) &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 80)) &&
+        (!('role' in data) || (data.role is string && data.role.size() <= 32)) &&
+        (!('eventType' in data) || (data.eventType is string && data.eventType.size() > 0 && data.eventType.size() <= 80)) &&
+        (!('event' in data) || (data.event is string && data.event.size() > 0 && data.event.size() <= 80)) &&
+        (!('eventName' in data) || (data.eventName is string && data.eventName.size() > 0 && data.eventName.size() <= 80)) &&
+        (!('type' in data) || (data.type is string && data.type.size() > 0 && data.type.size() <= 64)) &&
+        (!('category' in data) || (data.category is string && data.category.size() <= 64)) &&
+        (!('page' in data) || (data.page is string && data.page.size() <= 120)) &&
+        (!('route' in data) || (data.route is string && data.route.size() <= 120)) &&
+        (!('planTier' in data) || (data.planTier is string && data.planTier.size() <= 32)) &&
+        (!('roomId' in data) || data.roomId == null || (data.roomId is string && data.roomId.size() <= 64)) &&
+        (!('meta' in data) || isValidTelemetryMeta(data.meta)) &&
+        (!('metadata' in data) || isValidTelemetryMeta(data.metadata)) &&
+        (!('deviceType' in data) || (data.deviceType is string && data.deviceType.size() <= 64)) &&
+        (!('deviceSummary' in data) || (data.deviceSummary is string && data.deviceSummary.size() <= 64)) &&
+        (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 32)) &&
+        (!('createdAt' in data) || isValidTimestampOrDateString(data.createdAt)) &&
+        (!('createdAtMs' in data) || (data.createdAtMs is int && data.createdAtMs > 0)) &&
+        (!('timestamp' in data) || data.timestamp is timestamp || data.timestamp is int || (data.timestamp is string && data.timestamp.size() <= 64));
+    }
+
+    // =========================================================================
+    // Legacy Top-Level Cycles (Locked down for public SaaS launch)
+    // =========================================================================
+
+    match /cycles/{cycleId}/{document=**} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    match /cycles/{cycleId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // User Profiles (/users/{uid})
+    // =========================================================================
+
+    match /users/{uid} {
+      // Only the profile owner, their Room Admin, or Super Admin can read PII
+      allow read: if isSuperAdmin() ||
+        isOwner(uid) ||
+        (isSignedIn() && resource != null && ('roomId' in resource.data) && isRoomAdmin(resource.data.roomId));
+
+      // Self-signup (Room Admin) OR Room Admin provisioning a member account in their own room
+      allow create: if isSuperAdmin() || (
+        isSignedIn() &&
+        isValidUser(request.resource.data) &&
+        request.resource.data.displayName.size() > 0 &&
+        !request.resource.data.keys().hasAny([
+          'subscription', 'featureOverrides', 'superAdmin', 'isSuperAdmin',
+          'customClaims', 'billingHistory', 'planExpiresAt'
+        ]) &&
+        (!('planTier' in request.resource.data) || request.resource.data.planTier == 'free') &&
+        (!('uid' in request.resource.data) || request.resource.data.uid == uid) &&
+        (
+          // 1. Self-registration as new Room Admin
+          (
+            isOwner(uid) &&
+            request.resource.data.role == 'admin' &&
+            (!('disabled' in request.resource.data) || request.resource.data.disabled == false) &&
+            (
+              !('roomId' in request.resource.data) ||
+              request.resource.data.roomId == null ||
+              (
+                isExpectedOwnRoomId(request.resource.data.roomId) &&
+                (!roomExists(request.resource.data.roomId) ||
+                  get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.adminUid == request.auth.uid)
+              )
+            )
+          ) ||
+          // 2. Room Admin creating a roommate member account in their own room
+          (
+            request.auth.uid != uid &&
+            request.resource.data.role == 'member' &&
+            ('roomId' in request.resource.data) &&
+            isRoomAdmin(request.resource.data.roomId)
+          )
+        )
+      );
+
+      // Self-update (strictly non-privileged fields) OR Room Admin managing members in own room
+      allow update: if isSuperAdmin() || (
+        isSignedIn() &&
+        isValidUser(request.resource.data) &&
+        (
+          // 1. User updating own safe profile / personal tracker / login telemetry fields
+          (
+            isOwner(uid) &&
+            (!('disabled' in resource.data) || resource.data.disabled != true) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'uid', 'email', 'roomId', 'displayName', 'memberName',
+              'whatsapp', 'upiId', 'bioNote', 'bloodGroup', 'emergencyContact',
+              'whatsappReminders', 'photoDataUrl', 'lastLoginAt', 'lastActiveMs',
+              'deviceType', 'deviceSummary', 'loginCount',
+              'personalExpenses', 'personalBudget', 'updatedAt'
+            ]) &&
+            (
+              !('uid' in request.resource.data.diff(resource.data).affectedKeys()) ||
+              (!('uid' in resource.data) && request.resource.data.uid == uid)
+            ) &&
+            (
+              !('email' in request.resource.data.diff(resource.data).affectedKeys()) ||
+              (!('email' in resource.data) && request.resource.data.email == request.auth.token.email)
+            ) &&
+            (
+              !('roomId' in request.resource.data.diff(resource.data).affectedKeys()) ||
+              (
+                (!('roomId' in resource.data) || resource.data.roomId == null) &&
+                isExpectedOwnRoomId(request.resource.data.roomId) &&
+                (!roomExists(request.resource.data.roomId) ||
+                  get(/databases/$(database)/documents/rooms/$(request.resource.data.roomId)).data.adminUid == request.auth.uid)
+              )
+            )
+          ) ||
+          // 2. Room Admin updating member details, password vault, or disabled toggle in own room
+          (
+            request.auth.uid != uid &&
+            ('roomId' in resource.data) &&
+            resource.data.role == 'member' &&
+            isRoomAdmin(resource.data.roomId) &&
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'uid', 'displayName', 'memberName', 'whatsapp', 'bioNote',
+              'bloodGroup', 'emergencyContact', 'whatsappReminders', 'photoDataUrl',
+              'savedPassword', 'disabled', 'updatedAt'
+            ]) &&
+            (
+              !('uid' in request.resource.data.diff(resource.data).affectedKeys()) ||
+              (!('uid' in resource.data) && request.resource.data.uid == uid)
+            )
+          )
+        )
+      );
+
+      // Only Super Admin or the Room Admin of a member account can delete a user profile doc
+      allow delete: if isSuperAdmin() || (
+        isSignedIn() &&
+        ('roomId' in resource.data) &&
+        resource.data.role == 'member' &&
+        isRoomAdmin(resource.data.roomId)
+      );
+    }
+
+    // =========================================================================
+    // Multi-Room Namespace (/rooms/{roomId})
+    // =========================================================================
+
+    match /rooms/{roomId} {
+      allow read: if isSuperAdmin() || belongsToRoom(roomId) || isRoomAdmin(roomId);
+
+      allow create: if isSuperAdmin() || (
+        isSignedIn() &&
+        isValidRoom(request.resource.data) &&
+        request.resource.data.adminUid == request.auth.uid &&
+        !request.resource.data.keys().hasAny([
+          'planTier', 'subscription', 'featureOverrides', 'suspended'
+        ])
+      );
+
+      allow update: if isSuperAdmin() || (
+        isRoomAdmin(roomId) &&
+        isValidRoom(request.resource.data) &&
+        areImmutableFieldsUnchanged([
+          'adminUid', 'createdAt', 'planTier', 'subscription', 'featureOverrides', 'suspended'
+        ])
+      );
+
+      allow delete: if isSuperAdmin() || isRoomAdmin(roomId);
+
+      // Cycles & Expenses
+      match /cycles/{cycleId} {
+        allow read: if isSuperAdmin() || belongsToRoom(roomId) || isRoomAdmin(roomId);
+
+        allow create: if isSuperAdmin() || (
+          isRoomAdmin(roomId) &&
+          isValidCycle(request.resource.data)
+        );
+
+        allow update: if isSuperAdmin() || (
+          isValidCycle(request.resource.data) &&
+          (
+            isRoomAdmin(roomId) ||
+            (
+              belongsToRoom(roomId) &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'expenses', 'auditLogs', 'partialPayments', 'activeMembers'
+              ]) &&
+              (
+                !('partialPayments' in request.resource.data.diff(resource.data).affectedKeys()) ||
+                (!('partialPayments' in resource.data) && request.resource.data.partialPayments == {})
+              ) &&
+              (
+                !('activeMembers' in request.resource.data.diff(resource.data).affectedKeys()) ||
+                !('activeMembers' in resource.data)
+              )
+            )
+          )
+        );
+
+        allow delete: if isSuperAdmin() || isRoomAdmin(roomId);
+
+        match /expenses/{expId} {
+          allow read: if isSuperAdmin() || belongsToRoom(roomId) || isRoomAdmin(roomId);
+
+          allow create: if isSuperAdmin() || (
+            isValidRoomExpense(request.resource.data) &&
+            (
+              isRoomAdmin(roomId) ||
+              (
+                belongsToRoom(roomId) &&
+                request.resource.data.addedByUid == request.auth.uid
+              )
+            )
+          );
+
+          allow update: if isSuperAdmin() || (
+            isValidRoomExpense(request.resource.data) &&
+            (
+              isRoomAdmin(roomId) ||
+              (
+                belongsToRoom(roomId) &&
+                resource.data.addedByUid == request.auth.uid &&
+                request.resource.data.addedByUid == resource.data.addedByUid
+              )
+            )
+          );
+
+          allow delete: if isSuperAdmin() ||
+            isRoomAdmin(roomId) ||
+            (belongsToRoom(roomId) && resource.data.addedByUid == request.auth.uid);
+        }
+
+        match /auditLogs/{logId} {
+          allow read: if isSuperAdmin() || belongsToRoom(roomId) || isRoomAdmin(roomId);
+          allow create: if isSuperAdmin() || (
+            (belongsToRoom(roomId) || isRoomAdmin(roomId)) &&
+            isValidAuditLog(request.resource.data)
+          );
+          allow update, delete: if isSuperAdmin();
+        }
+      }
+
+      // Real-Time Room Group Chat
+      match /messages/{msgId} {
+        allow read: if isSuperAdmin() || belongsToRoom(roomId) || isRoomAdmin(roomId);
+
+        allow create: if isSuperAdmin() || (
+          (belongsToRoom(roomId) || isRoomAdmin(roomId)) &&
+          isValidRoomMessage(request.resource.data) &&
+          request.resource.data.senderUid == request.auth.uid &&
+          (request.resource.data.role == 'member' || isRoomAdmin(roomId)) &&
+          (!('messageType' in request.resource.data) || request.resource.data.messageType != 'announcement' || isRoomAdmin(roomId)) &&
+          (!('pinned' in request.resource.data) || request.resource.data.pinned != true || isRoomAdmin(roomId)) &&
+          (!('pinnedBy' in request.resource.data) || request.resource.data.pinnedBy == null || isRoomAdmin(roomId)) &&
+          (!('deleted' in request.resource.data) || request.resource.data.deleted == false) &&
+          (!('editedAtMs' in request.resource.data) || request.resource.data.editedAtMs == null) &&
+          (!('reactions' in request.resource.data) || (request.resource.data.reactions is map && request.resource.data.reactions.size() == 0))
+        );
+
+        allow update: if isSuperAdmin() || (
+          isRoomAdmin(roomId) &&
+          isValidRoomMessage(request.resource.data) &&
+          areImmutableFieldsUnchanged(['senderUid', 'createdAtMs', 'createdAt'])
+        ) || (
+          belongsToRoom(roomId) &&
+          resource.data.senderUid == request.auth.uid &&
+          (!('deleted' in resource.data) || resource.data.deleted != true) &&
+          isValidRoomMessage(request.resource.data) &&
+          areImmutableFieldsUnchanged(['senderUid', 'senderName', 'role', 'createdAtMs', 'createdAt']) &&
+          (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'editedAtMs', 'deleted']) ||
+            (
+              ('deleted' in request.resource.data) &&
+              request.resource.data.deleted == true &&
+              request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                'text', 'editedAtMs', 'deleted', 'imageUrl', 'poll', 'billMeta', 'replyTo'
+              ]) &&
+              (!('imageUrl' in request.resource.data) || request.resource.data.imageUrl == null || request.resource.data.imageUrl == '') &&
+              (!('poll' in request.resource.data) || request.resource.data.poll == null) &&
+              (!('billMeta' in request.resource.data) || request.resource.data.billMeta == null) &&
+              (!('replyTo' in request.resource.data) || request.resource.data.replyTo == null)
+            )
+          )
+        ) || (
+          (belongsToRoom(roomId) || isRoomAdmin(roomId)) &&
+          (!('deleted' in resource.data) || resource.data.deleted != true) &&
+          isValidRoomMessage(request.resource.data) &&
+          areImmutableFieldsUnchanged(['senderUid', 'senderName', 'role', 'createdAtMs', 'createdAt']) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'poll']) &&
+          (
+            !('reactions' in request.resource.data.diff(resource.data).affectedKeys()) ||
+            (request.resource.data.reactions is map && request.resource.data.reactions.size() <= 20)
+          ) &&
+          (
+            !('poll' in request.resource.data.diff(resource.data).affectedKeys()) ||
+            isValidMemberPollUpdate(resource.data, request.resource.data)
+          )
+        );
+
+        allow delete: if isSuperAdmin() ||
+          isRoomAdmin(roomId) ||
+          (belongsToRoom(roomId) && resource.data.senderUid == request.auth.uid);
+      }
+    }
+
+    // =========================================================================
+    // SaaS Public Configuration (/system_config/{docId})
+    // Public read enabled ONLY for pricing_plans, features, and campaigns on
+    // AuthPage; NO secrets or Merchant VPA may ever be stored here.
+    // =========================================================================
+
+    match /system_config/{docId} {
+      allow read: if true;
+      allow write: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // SaaS Payment Orders (/payment_orders/{orderId})
+    // =========================================================================
+
+    match /payment_orders/{orderId} {
+      allow read: if isSuperAdmin() ||
+        (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isSuperAdmin() || (
+        isSignedIn() &&
+        isValidPaymentOrder(request.resource.data) &&
+        request.resource.data.uid == request.auth.uid &&
+        request.resource.data.status in ['created', 'pending_verification'] &&
+        hasNoServerOrderVerificationFields(request.resource.data)
+      );
+
+      allow update: if isSuperAdmin() || (
+        isSignedIn() &&
+        isValidPaymentOrder(request.resource.data) &&
+        resource.data.uid == request.auth.uid &&
+        resource.data.status in ['created', 'pending_verification'] &&
+        request.resource.data.status == 'pending_verification' &&
+        hasNoServerOrderVerificationFields(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'utr', 'utrNumber', 'payerUpiId', 'payerName',
+          'proofNote', 'screenshotUrl', 'submittedAt', 'updatedAt'
+        ]) &&
+        request.resource.data.uid == resource.data.uid &&
+        request.resource.data.amount == resource.data.amount &&
+        request.resource.data.planId == resource.data.planId
+      );
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // Anti-Replay UTR Registry (/utr_registry/{utrId})
+    // =========================================================================
+
+    match /utr_registry/{utrId} {
+      allow read, update, delete: if isSuperAdmin();
+      allow create: if isSuperAdmin() || (
+        isSignedIn() &&
+        isValidUtrClaim(utrId, request.resource.data)
+      );
+    }
+
+    // =========================================================================
+    // Founder Sovereign Vault & Ghost Mode Audit (Super Admin ONLY)
+    // =========================================================================
+
+    match /founder_private_vault/{docId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    match /founder_private_audit/{logId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // Super Admin Disaster Recovery: Recycle Bin & System Snapshots (Super Admin ONLY)
+    // =========================================================================
+
+    match /admin_recycle_bin/{trashId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    match /system_snapshots/{snapshotId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // Product Telemetry Events (/telemetry_events/{eventId})
+    // =========================================================================
+
+    match /telemetry_events/{eventId} {
+      allow create: if isSuperAdmin() || (
+        isSignedIn() &&
+        isValidTelemetryEvent(request.resource.data)
+      );
+      allow read, update, delete: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // Security Lockouts Telemetry (/security_lockouts/{lockId})
+    // Written by server `/api/security-event` (Admin SDK). Contains sensitive
+    // lockout & user PII; normal clients must NEVER read or write directly.
+    // =========================================================================
+
+    match /security_lockouts/{lockId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    // =========================================================================
+    // Default Deny Catch-All
+    // =========================================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
